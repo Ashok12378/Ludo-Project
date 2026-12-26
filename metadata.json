@@ -1,0 +1,6 @@
+{
+  "name": "Royal Ludo",
+  "description": "Offline local multiplayer wooden Ludo board game for up to 4 players with customizable rules, selectable board themes, cute avatars, tournament mode, and win/loss stats.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
