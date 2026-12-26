@@ -7,28 +7,79 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-debug-apk:
     name: Build Debug APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK (API 37 & Build Tools 37.0.0)
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+          # Locate sdkmanager in standard cmdline-tools paths
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_DIR/cmdline-tools/bin/sdkmanager" \
+            "$(command -v sdkmanager 2>/dev/null || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
 
-      - name: Prepare .env file for Secrets Gradle Plugin
+          if [ -z "$SDKMANAGER" ]; then
+            echo "cmdline-tools not found; downloading latest..."
+            TMP_ZIP="/tmp/cmdline-tools.zip"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$TMP_ZIP"
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            unzip -q "$TMP_ZIP" -d "$SDK_DIR/cmdline-tools"
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+            rm -f "$TMP_ZIP"
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
+
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools"
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37.0" \
+            || "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37"
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;37.0.0"
+
+          echo "Installed platforms:"
+          ls -la "$SDK_DIR/platforms" || true
+          echo "Installed build-tools:"
+          ls -la "$SDK_DIR/build-tools" || true
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Prepare .env for Secrets Gradle Plugin
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
@@ -38,25 +89,44 @@ jobs:
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+              if tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore && [ -s debug.keystore ]; then
+                echo "Decoded debug.keystore from debug.keystore.base64"
+              else
+                echo "debug.keystore.base64 decode failed; generating fresh debug.keystore"
+                rm -f debug.keystore
+              fi
             fi
           fi
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
-      - name: Make Gradle wrapper executable
-        run: chmod +x ./gradlew
+      - name: Normalize Gradle wrapper & verify jar
+        run: |
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
+          ls -lh gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: |
+          ./gradlew :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+
+      - name: Verify APK output
+        run: |
+          ls -lh app/build/outputs/apk/debug/
+          test -f app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
@@ -64,10 +134,12 @@ jobs:
           name: royal-ludo-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 30
 
   build-release-apk:
-    name: Build Signed Release APK (Optional)
+    name: Build Signed Release APK (Manual)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: ${{ github.event_name == 'workflow_dispatch' }}
     env:
       KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -78,51 +150,98 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify release signing secrets
+      - name: Check release signing secrets
+        id: secrets_check
         run: |
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
-            echo "Skipping release build: add KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD repository secrets."
-            echo "HAS_SECRETS=false" >> "$GITHUB_ENV"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping signed release build — add KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD in GitHub Repo Secrets."
           else
-            echo "HAS_SECRETS=true" >> "$GITHUB_ENV"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Set up JDK 17
-        if: env.HAS_SECRETS == 'true'
+      - name: Set up JDK 21
+        if: steps.secrets_check.outputs.ready == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Set up Android SDK
-        if: env.HAS_SECRETS == 'true'
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK (API 37 & Build Tools 37.0.0)
+        if: steps.secrets_check.outputs.ready == 'true'
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
 
-      - name: Set up Gradle
-        if: env.HAS_SECRETS == 'true'
-        uses: gradle/actions/setup-gradle@v4
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_DIR/cmdline-tools/bin/sdkmanager" \
+            "$(command -v sdkmanager 2>/dev/null || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER" ]; then
+            TMP_ZIP="/tmp/cmdline-tools.zip"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$TMP_ZIP"
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            unzip -q "$TMP_ZIP" -d "$SDK_DIR/cmdline-tools"
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+            rm -f "$TMP_ZIP"
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools"
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37.0" \
+            || "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37"
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;37.0.0"
+
+      - name: Cache Gradle packages
+        if: steps.secrets_check.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Prepare .env and release keystore
-        if: env.HAS_SECRETS == 'true'
+        if: steps.secrets_check.outputs.ready == 'true'
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > my-upload-key.jks
           echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$GITHUB_ENV"
 
-      - name: Make Gradle wrapper executable
-        if: env.HAS_SECRETS == 'true'
-        run: chmod +x ./gradlew
+      - name: Normalize Gradle wrapper
+        if: steps.secrets_check.outputs.ready == 'true'
+        run: |
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
 
       - name: Build Release APK
-        if: env.HAS_SECRETS == 'true'
-        run: ./gradlew :app:assembleRelease --no-daemon
+        if: steps.secrets_check.outputs.ready == 'true'
+        run: |
+          ./gradlew :app:assembleRelease \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
 
       - name: Upload Release APK
-        if: env.HAS_SECRETS == 'true'
+        if: steps.secrets_check.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: royal-ludo-release-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+          retention-days: 30
