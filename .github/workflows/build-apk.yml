@@ -1,0 +1,128 @@
+name: Build Royal Ludo APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-debug-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare .env file for Secrets Gradle Plugin
+        run: |
+          if [ ! -f .env ] && [ -f .env.example ]; then
+            cp .env.example .env
+          fi
+
+      - name: Prepare debug.keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: royal-ludo-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  build-release-apk:
+    name: Build Signed Release APK (Optional)
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify release signing secrets
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Skipping release build: add KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD repository secrets."
+            echo "HAS_SECRETS=false" >> "$GITHUB_ENV"
+          else
+            echo "HAS_SECRETS=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up JDK 17
+        if: env.HAS_SECRETS == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        if: env.HAS_SECRETS == 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        if: env.HAS_SECRETS == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare .env and release keystore
+        if: env.HAS_SECRETS == 'true'
+        run: |
+          if [ ! -f .env ] && [ -f .env.example ]; then
+            cp .env.example .env
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+          echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$GITHUB_ENV"
+
+      - name: Make Gradle wrapper executable
+        if: env.HAS_SECRETS == 'true'
+        run: chmod +x ./gradlew
+
+      - name: Build Release APK
+        if: env.HAS_SECRETS == 'true'
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Upload Release APK
+        if: env.HAS_SECRETS == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: royal-ludo-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
